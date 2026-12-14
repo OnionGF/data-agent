@@ -1,0 +1,187 @@
+import uuid
+from pathlib import Path
+
+from langchain_huggingface import HuggingFaceEndpointEmbeddings
+from omegaconf import OmegaConf
+
+from app.conf.meta_config import MetaConfig
+from app.core.log import logger
+from app.models.es.value_info_es import ValueInfoEs
+from app.models.mysql.column_info_mysql import ColumnInfoMySql
+from app.models.mysql.table_info_mysql import TableInfoMySQL
+from app.models.qdrant.column_info_qdrant import ColumnInfoQdrant
+from app.respositories.es.value_es_repository import ValueEsRepository
+from app.respositories.mysql.dw_mysql_repository import DwMysqlRepository
+from app.respositories.mysql.meta_mysql_repository import MetaMysqlRepository
+from app.respositories.qdrant.column_qdrant_repository import ColumnQdrantRepository
+
+
+class MetaKnowledgeService:
+    def __init__(self,
+                dw_mysql_repository: DwMysqlRepository,
+                meta_mysql_repository: MetaMysqlRepository,
+                column_qdrant_repository: ColumnQdrantRepository,
+                embedding_client: HuggingFaceEndpointEmbeddings,
+                value_es_repository: ValueEsRepository,
+                ):
+        self.meta_mysql_repository = meta_mysql_repository
+        self.dw_mysql_repository = dw_mysql_repository
+        self.column_qdrant_repository = column_qdrant_repository
+        self.embedding_client = embedding_client
+        self.value_es_repository = value_es_repository
+
+    async def build(self, file_path: Path):
+
+        # 加载配置文件读取数据
+        context = OmegaConf.load(str(file_path))
+
+        schema = OmegaConf.structured(MetaConfig)
+
+        meta_config = OmegaConf.to_object(OmegaConf.merge(schema, context))
+
+        logger.info(f"加载配置文件完成")
+
+
+        if meta_config.tables:
+            # 保存到meta数据库
+            column_infos:list[ColumnInfoMySql]=await self._save_table_info_to_meta_db(meta_config)
+            logger.info("保存表信息到meta数据库")
+            # 为字段信息构建向量索引
+            await self._save_column_info_to_qdrant(column_infos)
+            logger.info("为字段构建向量索引")
+
+            await self._save_value_info_to_es(column_infos, meta_config)
+            logger.info("为字段值构建全文索引")
+
+        # 保存指标信息到meta数据库
+        # 为指标信息构建向量索引
+
+    async def _save_table_info_to_meta_db(self, meta_config):
+        # 保存表信息到meta数据库
+        table_infos: list[TableInfoMySQL] = []
+        column_infos: list[ColumnInfoMySql] = []
+        for table in meta_config.tables:
+            table_info_mysql: TableInfoMySQL = TableInfoMySQL(
+                id=table.name,
+                name=table.name,
+                role=table.role,
+                description=table.description,
+            )
+            table_infos.append(table_info_mysql)
+            # 查询表字段的类型数据
+            column_types: dict[str, str] = await self.dw_mysql_repository.get_column_types(table.name)
+            # 获取字段列表 封装字段数据
+            for column in table.columns:
+                # 查询字段值
+                column_values: list[str] = await self.dw_mysql_repository.get_column_values(table.name, column.name)
+                column_info = ColumnInfoMySql(
+                    id=f"{table.name}.{column.name}",
+                    name=column.name,
+                    type=column_types[column.name],
+                    role=column.role,
+                    examples=column_values,
+                    description=column.description,
+                    alias=column.alias,
+                    table_id=table.name,
+                )
+                column_infos.append(column_info)
+
+        return column_infos
+
+
+        # async with self.meta_mysql_repository.session.begin():
+        #     await self.meta_mysql_repository.save_table_infos(table_infos)
+        #     await self.meta_mysql_repository.save_column_infos(column_infos)
+        #
+
+    def _convert_column_info_from_mysql_to_qdrant(self, column_info: ColumnInfoMySql):
+        return ColumnInfoQdrant(
+            id=column_info.id,
+            name=column_info.name,
+            type=column_info.type,
+            role=column_info.role,
+            examples=column_info.examples,
+            description=column_info.description,
+            alias=column_info.alias,
+            table_id=column_info.table_id,
+        )
+
+    async def _save_column_info_to_qdrant(self, column_infos:list[ColumnInfoMySql]):
+        await self.column_qdrant_repository.ensure_collection()
+        # 构建向量存储集合
+        points: list[dict] = []
+        for column_info in column_infos:
+            # name
+            points.append({
+                "id": uuid.uuid4(),
+                "embedding_text": column_info.name,
+                "payload": self._convert_column_info_from_mysql_to_qdrant(column_info)
+            })
+            # description
+            points.append({
+                "id": uuid.uuid4(),
+                "embedding_text": column_info.description,
+                "payload": self._convert_column_info_from_mysql_to_qdrant(column_info)
+            })
+
+            # alias
+            for alia in column_info.alias:
+                points.append({
+                    "id": uuid.uuid4(),
+                    "embedding_text": alia,
+                    "payload": self._convert_column_info_from_mysql_to_qdrant(column_info)
+                })
+
+        # 获取所有的向量文本
+        embedding_texts = [point["embedding_text"] for point in points]
+        batch_size = 10
+        embeddings: list[list[float]] = []
+        for i in range(0, len(embedding_texts), batch_size):
+            # 获取批次数据
+            batch_embedding_texts = embedding_texts[i:i + batch_size]
+            batch_embeddings = await self.embedding_client.aembed_documents(batch_embedding_texts)
+            # 收集 批次数据
+            embeddings.extend(batch_embeddings)
+
+        ids = [point["id"] for point in points]
+        payloads = [point["payload"] for point in points]
+
+        # 存储向量字段数据到qdrant
+        await  self.column_qdrant_repository.upsert_embedding(ids, embeddings, payloads)
+
+    async def _save_value_info_to_es(self, column_infos:list[ColumnInfoMySql], meta_config: MetaConfig):
+        # 确保存储字段值的索引存在
+        await self.value_es_repository.ensure_index()
+
+        # 获取所有字段的值是否进行全文索引的标识
+        column2sync: dict[str, bool] = {}
+        for table in meta_config.tables:
+            for column in table.columns:
+                column2sync[column.name] = column.sync
+
+        # 收集所有字段值数据
+        value_infos: list[ValueInfoEs] = []
+        # 为字段值信息构建全文索引
+        for column_info in column_infos:
+            # 获取当前字段的索引标识
+            sync = column2sync[column_info.name]
+            if sync:
+                # 根据列名查询这一列的所有值
+                column_values: list[str] = await self.dw_mysql_repository.get_column_values(column_info.table_id,
+                                                                                            column_info.name,
+                                                                                            limit=10000)
+
+                # 遍历字段值列表
+                for column_value in column_values:
+                    value_info_es = ValueInfoEs(
+                        id=f"{column_info.id}.{column_value}",
+                        value=column_value,
+                        type=column_info.type,
+                        column_id=column_info.id,
+                        column_name=column_info.name,
+                        table_id=column_info.table_id,
+                        table_name=column_info.table_id,
+                    )
+                    value_infos.append(value_info_es)
+        # 保存到es
+        await self.value_es_repository.save_column_values(value_infos)

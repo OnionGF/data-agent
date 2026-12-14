@@ -1,0 +1,16 @@
+.DS_Store
+.idea/
+.venv/
+.codex/
+.agents/
+.aws/
+
+__pycache__/
+*.py[cod]
+*.log
+logs/
+app/**/logs/
+
+conf/app_config.yaml
+docker/embedding/bge-large-zh-v1.5/
+

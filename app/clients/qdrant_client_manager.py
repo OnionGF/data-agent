@@ -17,7 +17,11 @@ class QdrantClientManager:
         return f"http://{self.config.host}:{self.config.port}"
 
     def init(self):
-        self.client = AsyncQdrantClient(self._get_url(),trust_env=False)
+        self.client = AsyncQdrantClient(
+            self._get_url(),
+            trust_env=False,
+            check_compatibility=False,
+        )
 
     async def close(self):
         await self.client.close()

@@ -9,6 +9,7 @@ from app.clients.qdrant_client_manager import qdrant_client_manager
 from app.respositories.es.value_es_repository import ValueEsRepository
 from app.respositories.mysql.dw_mysql_repository import DwMysqlRepository
 from app.respositories.mysql.meta_mysql_repository import MetaMysqlRepository
+from app.respositories.qdrant.metric_qdrant_repository import MetricQdrantRepository
 from app.respositories.qdrant.column_qdrant_repository import ColumnQdrantRepository
 from app.services.meta_knowledge_services import MetaKnowledgeService
 
@@ -26,6 +27,7 @@ async def build(file_path: Path):
         dw_mysql_repository = DwMysqlRepository(dw_session)
         column_qdrant_repository = ColumnQdrantRepository(qdrant_client_manager.client)
         value_es_repository = ValueEsRepository(es_client_manager.client)
+        metric_qdrant_repository = MetricQdrantRepository(qdrant_client_manager.client)
         # 创建services对象
         meta_knowledge_services = MetaKnowledgeService(
             meta_mysql_repository=meta_mysql_repository,
@@ -33,6 +35,7 @@ async def build(file_path: Path):
             column_qdrant_repository=column_qdrant_repository,
             embedding_client=embedding_client_manager.client,
             value_es_repository=value_es_repository,
+            metric_qdrant_repository=metric_qdrant_repository,
         )
         # 调用业务函数
         await meta_knowledge_services.build(file_path)
